@@ -340,9 +340,10 @@ describeEmbeddedPostgres("agent privacy and subordinate delegation", { concurren
     // A member of the granted Founders team can read the private agent.
     expect((await request(teamMemberBoardApp).get(`/api/agents/${f.subordinateAgent.id}`)).status).toBe(200);
 
-    // Outsider user and peer agent cannot read the private agent, its configuration, or see it in list/org.
+    // Outsider user and peer agent cannot read or mutate the private agent, its configuration, or see it in list/org.
     expect((await request(outsiderBoardApp).get(`/api/agents/${f.subordinateAgent.id}`)).status).toBe(404);
     expect((await request(outsiderBoardApp).get(`/api/agents/${f.subordinateAgent.id}/configuration`)).status).toBe(404);
+    expect((await request(outsiderBoardApp).patch(`/api/agents/${f.subordinateAgent.id}`).send({ title: "Unauthorized Edit" })).status).toBe(404);
     expect((await request(peerApp).get(`/api/agents/${f.subordinateAgent.id}`)).status).toBe(404);
     const outsiderList = await request(outsiderBoardApp).get(`/api/companies/${f.companyId}/agents`);
     expect(outsiderList.status).toBe(200);

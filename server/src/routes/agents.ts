@@ -2053,11 +2053,23 @@ function inlineAgentFileMimeType(filename: string): string | null {
     throw forbidden(`User access required: only a user can terminate an agent. Ask a person with user access to open ${profile} and choose Terminate from its actions menu.`);
   }
 
-  async function assertCanUpdateAgent(req: Request, targetAgent: { id: string; companyId: string }) {
+  async function assertCanUpdateAgent(
+    req: Request,
+    targetAgent: {
+      id: string;
+      companyId: string;
+      visibility?: string | null;
+      privacyOwnerUserId?: string | null;
+      ownerTeamId?: string | null;
+    },
+  ) {
     if (!hasCompanyAccess(req, targetAgent.companyId)) {
       throw notFound("Agent not found");
     }
     assertCompanyAccess(req, targetAgent.companyId);
+    if (targetAgent.visibility === "private" && !(await canActorReadPrivateAgent(db, req.actor, targetAgent))) {
+      throw notFound("Agent not found");
+    }
     const decision = await access.decide({
       actor: req.actor,
       action: "agent_config:update",
@@ -5064,6 +5076,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
     const revisionId = req.params.revisionId as string;
     const existing = await getAccessibleResource(req, res, svc.getById(id), "Agent not found");
     if (!existing) return;
+    if (!(await assertAgentReadAllowed(req, res, existing))) return;
     await assertCanUpdateAgent(req, existing);
 
     const revision = await svc.getConfigRevision(id, revisionId);
@@ -5950,6 +5963,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
     const id = req.params.id as string;
     const existing = await getAccessibleResource(req, res, svc.getById(id), "Agent not found");
     if (!existing) return;
+    if (!(await assertAgentReadAllowed(req, res, existing))) return;
 
     if (req.actor.type === "agent") {
       const actorAgent = req.actor.agentId ? await svc.getById(req.actor.agentId) : null;
@@ -6040,6 +6054,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
     const id = req.params.id as string;
     const existing = await getAccessibleResource(req, res, svc.getById(id), "Agent not found");
     if (!existing) return;
+    if (!(await assertAgentReadAllowed(req, res, existing))) return;
 
     await assertCanManageInstructionsPath(req, existing);
     assertExternalInstructionsAdmin(req, existing);
@@ -6123,6 +6138,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
     const id = req.params.id as string;
     const existing = await getAccessibleResource(req, res, svc.getById(id), "Agent not found");
     if (!existing) return;
+    if (!(await assertAgentReadAllowed(req, res, existing))) return;
     assertExternalInstructionsAdmin(req, existing);
     if (agentInstructionsBundleMode(existing) === "external") {
       await assertCanReadAgent(req, existing);
@@ -6136,6 +6152,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
     const id = req.params.id as string;
     const existing = await getAccessibleResource(req, res, svc.getById(id), "Agent not found");
     if (!existing) return;
+    if (!(await assertAgentReadAllowed(req, res, existing))) return;
     await assertCanManageInstructionsPath(req, existing);
     assertExternalInstructionsAdmin(req, existing);
     const effectiveBundleMode = req.body.mode ?? agentInstructionsBundleMode(existing) ?? "managed";
@@ -6187,6 +6204,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
     const id = req.params.id as string;
     const existing = await getAccessibleResource(req, res, svc.getById(id), "Agent not found");
     if (!existing) return;
+    if (!(await assertAgentReadAllowed(req, res, existing))) return;
     assertExternalInstructionsAdmin(req, existing);
     if (agentInstructionsBundleMode(existing) === "external") {
       await assertCanReadAgent(req, existing);
@@ -6244,6 +6262,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
     const id = req.params.id as string;
     const existing = await getAccessibleResource(req, res, svc.getById(id), "Agent not found");
     if (!existing) return;
+    if (!(await assertAgentReadAllowed(req, res, existing))) return;
     if (req.body.renameTo !== undefined) {
       await assertCanManageInstructionsPath(req, existing);
       assertExternalInstructionsAdmin(req, existing);
@@ -6398,6 +6417,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
     const id = req.params.id as string;
     const existing = await getAccessibleResource(req, res, svc.getById(id), "Agent not found");
     if (!existing) return;
+    if (!(await assertAgentReadAllowed(req, res, existing))) return;
     await assertCanManageInstructionsPath(req, existing);
     assertExternalInstructionsAdmin(req, existing);
 
@@ -6475,6 +6495,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
     const id = req.params.id as string;
     const existing = await getAccessibleResource(req, res, svc.getById(id), "Agent not found");
     if (!existing) return;
+    if (!(await assertAgentReadAllowed(req, res, existing))) return;
     // A budget change is the board-only budget control (PATCH /agents/:id/budgets),
     // so PATCH is never a way around it.
     if (hasOwn(req.body as object, "budgetMonthlyCents") && req.body.budgetMonthlyCents !== existing.budgetMonthlyCents) {
