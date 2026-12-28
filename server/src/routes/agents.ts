@@ -1457,19 +1457,52 @@ function inlineAgentFileMimeType(filename: string): string | null {
         }
       }
     }
-    const hasNestedReports = privacyFiltered.some((row) => Array.isArray(row.reports));
-    if (!hasNestedReports) return privacyFiltered;
-    return Promise.all(
-      privacyFiltered.map(async (row) => {
-        if (!Array.isArray(row.reports)) return row;
-        const filteredReports = await filterAgentsForActor(
-          req,
-          row.reports as Record<string, unknown>[],
-          typeof row.companyId === "string" ? row.companyId : fallbackCompanyId,
-        );
-        return { ...row, reports: filteredReports } as T;
-      }),
+    return privacyFiltered;
+  }
+
+  /**
+   * Filters an organization tree in a single batched read/privacy pass over all
+   * nodes, promoting readable descendants when an intermediate private manager
+   * is hidden from the caller.
+   */
+  async function filterOrgTreeForActor<T extends Record<string, unknown>>(
+    req: Request,
+    roots: T[],
+    companyId: string,
+  ): Promise<T[]> {
+    const flatNodes: T[] = [];
+    const collect = (nodes: T[]) => {
+      for (const node of nodes) {
+        flatNodes.push(node);
+        if (Array.isArray(node.reports)) {
+          collect(node.reports as T[]);
+        }
+      }
+    };
+    collect(roots);
+    if (flatNodes.length === 0) return [];
+
+    const visibleNodes = await filterAgentsForActor(req, flatNodes, companyId);
+    const visibleIds = new Set(
+      visibleNodes
+        .map((node) => (typeof node.id === "string" ? node.id : null))
+        .filter((id): id is string => Boolean(id)),
     );
+
+    const rebuild = (nodes: T[]): T[] => {
+      const result: T[] = [];
+      for (const node of nodes) {
+        const childReports = Array.isArray(node.reports) ? rebuild(node.reports as T[]) : [];
+        if (typeof node.id === "string" && visibleIds.has(node.id)) {
+          result.push({ ...node, reports: childReports } as T);
+        } else {
+          // Promote readable descendants whose manager was hidden.
+          result.push(...childReports);
+        }
+      }
+      return result;
+    };
+    return rebuild(roots);
   }
 
   async function getCurrentUserRedactionOptions() {
@@ -4742,7 +4775,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
   router.get("/companies/:companyId/org", async (req, res) => {
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
-    const tree = await filterAgentsForActor(req, await svc.orgForCompany(companyId), companyId);
+    const tree = await filterOrgTreeForActor(req, await svc.orgForCompany(companyId), companyId);
     const leanTree = tree.map((node) => toLeanOrgNode(node as Record<string, unknown>));
     res.json(leanTree);
   });
@@ -4751,7 +4784,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
     const style = (ORG_CHART_STYLES.includes(req.query.style as OrgChartStyle) ? req.query.style : "warmth") as OrgChartStyle;
-    const tree = await filterAgentsForActor(req, await svc.orgForCompany(companyId), companyId);
+    const tree = await filterOrgTreeForActor(req, await svc.orgForCompany(companyId), companyId);
     const leanTree = tree.map((node) => toLeanOrgNode(node as Record<string, unknown>));
     const svg = renderOrgChartSvg(leanTree as unknown as OrgNode[], style);
     res.setHeader("Content-Type", "image/svg+xml");
@@ -4763,7 +4796,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
     const style = (ORG_CHART_STYLES.includes(req.query.style as OrgChartStyle) ? req.query.style : "warmth") as OrgChartStyle;
-    const tree = await filterAgentsForActor(req, await svc.orgForCompany(companyId), companyId);
+    const tree = await filterOrgTreeForActor(req, await svc.orgForCompany(companyId), companyId);
     const leanTree = tree.map((node) => toLeanOrgNode(node as Record<string, unknown>));
     const png = await renderOrgChartPng(leanTree as unknown as OrgNode[], style);
     res.setHeader("Content-Type", "image/png");
@@ -5488,6 +5521,21 @@ function inlineAgentFileMimeType(filename: string): string | null {
                 ? req.actor.agentId
                 : null,
           },
+          ...(hireVisibility === "private" || (Array.isArray(hireAccessMembers) && hireAccessMembers.length > 0)
+            ? {
+                afterCreate: async (tx, created) => {
+                  await syncPrivateAgentAccessMembers(tx, {
+                    companyId,
+                    agentId: created.id,
+                    visibility: hireVisibility,
+                    privacyOwnerUserId: hirePrivacyOwnerUserId,
+                    actor: req.actor,
+                    accessMembers: Array.isArray(hireAccessMembers) ? (hireAccessMembers as AgentAccessMemberInput[]) : undefined,
+                    replace: false,
+                  });
+                },
+              }
+            : {}),
         },
       );
       const onboardingFirstAgentBundle = await resolveOnboardingFirstAgentBundle({
@@ -5500,17 +5548,6 @@ function inlineAgentFileMimeType(filename: string): string | null {
         createdAgent,
         onboardingFirstAgentBundle ?? instructionsBundle,
       );
-      if (hireVisibility === "private" || (Array.isArray(hireAccessMembers) && hireAccessMembers.length > 0)) {
-        await syncPrivateAgentAccessMembers(db, {
-          companyId,
-          agentId: agent.id,
-          visibility: hireVisibility,
-          privacyOwnerUserId: hirePrivacyOwnerUserId,
-          actor: req.actor,
-          accessMembers: Array.isArray(hireAccessMembers) ? (hireAccessMembers as AgentAccessMemberInput[]) : undefined,
-          replace: false,
-        });
-      }
 
       let approval: Awaited<ReturnType<typeof approvalsSvc.getById>> | null = null;
       const actor = getActorInfo(req);
@@ -5835,6 +5872,21 @@ function inlineAgentFileMimeType(filename: string): string | null {
           applyExistingWithoutClaim:
             req.actor.type !== "agent" && createApplyStoredClaudeLogin === true,
         },
+        ...(createVisibility === "private" || (Array.isArray(createAccessMembers) && createAccessMembers.length > 0)
+          ? {
+              afterCreate: async (tx, created) => {
+                await syncPrivateAgentAccessMembers(tx, {
+                  companyId,
+                  agentId: created.id,
+                  visibility: createVisibility,
+                  privacyOwnerUserId: createPrivacyOwnerUserId,
+                  actor: req.actor,
+                  accessMembers: Array.isArray(createAccessMembers) ? (createAccessMembers as AgentAccessMemberInput[]) : undefined,
+                  replace: false,
+                });
+              },
+            }
+          : {}),
       },
     );
     if (setupId) {
@@ -5856,17 +5908,6 @@ function inlineAgentFileMimeType(filename: string): string | null {
       createdAgent,
       onboardingFirstAgentBundle ?? instructionsBundle,
     );
-    if (createVisibility === "private" || (Array.isArray(createAccessMembers) && createAccessMembers.length > 0)) {
-      await syncPrivateAgentAccessMembers(db, {
-        companyId,
-        agentId: agent.id,
-        visibility: createVisibility,
-        privacyOwnerUserId: createPrivacyOwnerUserId,
-        actor: req.actor,
-        accessMembers: Array.isArray(createAccessMembers) ? (createAccessMembers as AgentAccessMemberInput[]) : undefined,
-        replace: false,
-      });
-    }
 
     const actor = getActorInfo(req);
     await logActivity(db, {
@@ -6883,52 +6924,26 @@ function inlineAgentFileMimeType(filename: string): string | null {
         applyExistingWithoutClaim:
           req.actor.type !== "agent" && applyStoredClaudeLogin,
       },
+      ...(touchesPrivacyFields
+        ? {
+            afterUpdate: async (tx: Db, updated: { id: string; companyId: string; visibility?: string | null; privacyOwnerUserId?: string | null }) => {
+              await syncPrivateAgentAccessMembers(tx, {
+                companyId: updated.companyId,
+                agentId: updated.id,
+                visibility: updated.visibility === "private" ? "private" : "open",
+                privacyOwnerUserId: updated.privacyOwnerUserId ?? resolveInitialAgentPrivacyOwnerUserId(req.actor, existing.privacyOwnerUserId),
+                actor: req.actor,
+                accessMembers: patchAccessMembers,
+                replace: touchesAccessMembers,
+              });
+            },
+          }
+        : {}),
     };
     const command = requestedStatus === "paused" ? "pause" : requestedStatus === "idle" ? "resume" : requestedStatus === "terminated" ? "terminate" : null;
-    let agent: Awaited<ReturnType<typeof svc.update>>;
-    if (privacyOnlyChange && !command) {
-      const nextVisibility = (patchData.visibility === "private" ? "private" : patchData.visibility === "open" ? "open" : existing.visibility === "private" ? "private" : "open") as "open" | "private";
-      const nextPrivacyOwnerUserId =
-        typeof patchData.privacyOwnerUserId === "string"
-          ? patchData.privacyOwnerUserId
-          : existing.privacyOwnerUserId ?? (nextVisibility === "private" ? resolveInitialAgentPrivacyOwnerUserId(req.actor, existing.privacyOwnerUserId) : null);
-      await db.transaction(async (tx) => {
-        const txDb = tx as unknown as Db;
-        await tx
-          .update(agentsTable)
-          .set({
-            visibility: nextVisibility,
-            privacyOwnerUserId: nextPrivacyOwnerUserId,
-            updatedAt: new Date(),
-          })
-          .where(and(eq(agentsTable.id, id), eq(agentsTable.companyId, existing.companyId)));
-        await syncPrivateAgentAccessMembers(txDb, {
-          companyId: existing.companyId,
-          agentId: existing.id,
-          visibility: nextVisibility,
-          privacyOwnerUserId: nextPrivacyOwnerUserId,
-          actor: req.actor,
-          accessMembers: patchAccessMembers,
-          replace: touchesAccessMembers,
-        });
-      });
-      agent = await svc.getById(id);
-    } else {
-      agent = command
-        ? await svcLifecycle.updateAndTransition(id, command, patchData, updateOptions)
-        : await svc.update(id, patchData, updateOptions);
-      if (agent && touchesPrivacyFields) {
-        await syncPrivateAgentAccessMembers(db, {
-          companyId: agent.companyId,
-          agentId: agent.id,
-          visibility: agent.visibility === "private" ? "private" : "open",
-          privacyOwnerUserId: agent.privacyOwnerUserId ?? resolveInitialAgentPrivacyOwnerUserId(req.actor, existing.privacyOwnerUserId),
-          actor: req.actor,
-          accessMembers: patchAccessMembers,
-          replace: touchesAccessMembers,
-        });
-      }
-    }
+    const agent = command
+      ? await svcLifecycle.updateAndTransition(id, command, patchData, updateOptions)
+      : await svc.update(id, patchData, updateOptions);
     if (!agent) {
       res.status(404).json({ error: "Agent not found" });
       return;

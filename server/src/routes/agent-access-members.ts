@@ -15,6 +15,7 @@ import {
   syncPrivateAgentAccessMembers,
 } from "../services/agent-privacy.js";
 import { accessService, logActivity } from "../services/index.js";
+import { assertAgentInteraction } from "../services/agent-interaction-policy.js";
 import { resolveActorResponsibleUserIds } from "../services/authorization-read-scope.js";
 import { assertCompanyAccess, getActorInfo, hasCompanyAccess } from "./authz.js";
 
@@ -75,6 +76,14 @@ export function registerAgentAccessMemberRoutes(router: Router, db: Db) {
 
       await db.transaction(async (tx) => {
         const txDb = tx as unknown as Db;
+        await assertAgentInteraction(txDb, {
+          companyId: agent.companyId,
+          actorAgentId: req.actor.type === "agent" ? req.actor.agentId : null,
+          actorCompanyId: req.actor.type === "agent" ? req.actor.companyId : undefined,
+          operation: "configure",
+          targetAgentId: agent.id,
+          lock: "update",
+        });
         if (!agent.privacyOwnerUserId && privacyOwnerUserId) {
           await tx
             .update(agents)
@@ -142,6 +151,14 @@ export function registerAgentAccessMemberRoutes(router: Router, db: Db) {
 
       await db.transaction(async (tx) => {
         const txDb = tx as unknown as Db;
+        await assertAgentInteraction(txDb, {
+          companyId: agent.companyId,
+          actorAgentId: req.actor.type === "agent" ? req.actor.agentId : null,
+          actorCompanyId: req.actor.type === "agent" ? req.actor.companyId : undefined,
+          operation: "configure",
+          targetAgentId: agent.id,
+          lock: "update",
+        });
         if (nextVisibility !== agent.visibility || privacyOwnerUserId !== agent.privacyOwnerUserId) {
           await tx
             .update(agents)
@@ -247,7 +264,18 @@ export function registerAgentAccessMemberRoutes(router: Router, db: Db) {
       }
     }
 
-    await db.delete(agentAccessMembers).where(eq(agentAccessMembers.id, member.id));
+    await db.transaction(async (tx) => {
+      const txDb = tx as unknown as Db;
+      await assertAgentInteraction(txDb, {
+        companyId: agent.companyId,
+        actorAgentId: req.actor.type === "agent" ? req.actor.agentId : null,
+        actorCompanyId: req.actor.type === "agent" ? req.actor.companyId : undefined,
+        operation: "configure",
+        targetAgentId: agent.id,
+        lock: "update",
+      });
+      await tx.delete(agentAccessMembers).where(eq(agentAccessMembers.id, member.id));
+    });
     const actor = getActorInfo(req);
     await logActivity(db, {
       companyId: agent.companyId,
