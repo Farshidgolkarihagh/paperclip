@@ -475,43 +475,46 @@ async function canBoardUserManageAgentPrivacy(
   if (userId === agent.privacyOwnerUserId || userId === agent.createdByUserId) {
     return true;
   }
-  if (options?.source !== "cloud_tenant" && !options?.ignoreInstanceAdmin) {
-    const [instAdmin] = await db
-      .select({ id: instanceUserRoles.id })
-      .from(instanceUserRoles)
-      .where(and(eq(instanceUserRoles.userId, userId), eq(instanceUserRoles.role, "instance_admin")))
-      .limit(1);
-    if (instAdmin) return true;
-  }
-  const [membership] = await db
-    .select({ role: companyMemberships.membershipRole })
-    .from(companyMemberships)
-    .where(
-      and(
-        eq(companyMemberships.companyId, companyId),
-        eq(companyMemberships.principalType, "user"),
-        eq(companyMemberships.principalId, userId),
-        eq(companyMemberships.status, "active"),
-      ),
-    )
-    .limit(1);
-  if (["owner", "admin"].includes(membership?.role ?? "")) return true;
-  if (agent.ownerTeamId) {
-    const [lead] = await db
-      .select({ id: teamMembers.id })
-      .from(teamMembers)
+  const checkInstanceAdmin = options?.source !== "cloud_tenant" && !options?.ignoreInstanceAdmin;
+  const [instAdminRows, membershipRows, teamLeadRows] = await Promise.all([
+    checkInstanceAdmin
+      ? db
+          .select({ id: instanceUserRoles.id })
+          .from(instanceUserRoles)
+          .where(and(eq(instanceUserRoles.userId, userId), eq(instanceUserRoles.role, "instance_admin")))
+          .limit(1)
+      : Promise.resolve([]),
+    db
+      .select({ role: companyMemberships.membershipRole })
+      .from(companyMemberships)
       .where(
         and(
-          eq(teamMembers.companyId, companyId),
-          eq(teamMembers.teamId, agent.ownerTeamId),
-          eq(teamMembers.subjectType, "user"),
-          eq(teamMembers.subjectId, userId),
-          eq(teamMembers.role, "lead"),
+          eq(companyMemberships.companyId, companyId),
+          eq(companyMemberships.principalType, "user"),
+          eq(companyMemberships.principalId, userId),
+          eq(companyMemberships.status, "active"),
         ),
       )
-      .limit(1);
-    if (lead) return true;
-  }
+      .limit(1),
+    agent.ownerTeamId
+      ? db
+          .select({ id: teamMembers.id })
+          .from(teamMembers)
+          .where(
+            and(
+              eq(teamMembers.companyId, companyId),
+              eq(teamMembers.teamId, agent.ownerTeamId),
+              eq(teamMembers.subjectType, "user"),
+              eq(teamMembers.subjectId, userId),
+              eq(teamMembers.role, "lead"),
+            ),
+          )
+          .limit(1)
+      : Promise.resolve([]),
+  ]);
+  if (instAdminRows.length > 0) return true;
+  if (["owner", "admin"].includes(membershipRows[0]?.role ?? "")) return true;
+  if (teamLeadRows.length > 0) return true;
   return false;
 }
 
@@ -529,34 +532,78 @@ export async function canActorManageAgentPrivacy(
     });
   }
   if (actor.type === "agent" && actor.agentId) {
-    if (!(await isStandardTrustRequest(db, req, agent.companyId))) return false;
-    if (!(await canActorReadPrivateAgent(db, actor, agent))) return false;
-    const isManagerOrSelf = agent.reportsTo === actor.agentId || agent.id === actor.agentId;
-    if (!isManagerOrSelf) return false;
+    // Only a direct manager agent (not the target agent itself) may manage privacy.
+    if (agent.reportsTo !== actor.agentId) return false;
+    const [isStandardTrust, canRead] = await Promise.all([
+      isStandardTrustRequest(db, req, agent.companyId),
+      canActorReadPrivateAgent(db, actor, agent),
+    ]);
+    if (!isStandardTrust || !canRead) return false;
     const responsibleUserIds = resolveActorResponsibleUserIds(actor);
     if (responsibleUserIds.length > 0) {
-      for (const userId of responsibleUserIds) {
-        const [membership] = await db
-          .select({ role: companyMemberships.membershipRole })
+      const usersNeedingOwnerCheck = agent.privacyOwnerUserId
+        ? responsibleUserIds.filter(
+            (uid) => uid !== agent.privacyOwnerUserId && uid !== agent.createdByUserId,
+          )
+        : [];
+      const [membershipRows, instAdminRows, teamLeadRows] = await Promise.all([
+        db
+          .select({
+            principalId: companyMemberships.principalId,
+            role: companyMemberships.membershipRole,
+          })
           .from(companyMemberships)
           .where(
             and(
               eq(companyMemberships.companyId, agent.companyId),
               eq(companyMemberships.principalType, "user"),
-              eq(companyMemberships.principalId, userId),
+              inTextArray(companyMemberships.principalId, responsibleUserIds),
               eq(companyMemberships.status, "active"),
             ),
-          )
-          .limit(1);
-        if (!membership || membership.role === "viewer") return false;
+          ),
+        usersNeedingOwnerCheck.length > 0 && !actor.ignoreInstanceAdmin
+          ? db
+              .select({ userId: instanceUserRoles.userId })
+              .from(instanceUserRoles)
+              .where(
+                and(
+                  inTextArray(instanceUserRoles.userId, usersNeedingOwnerCheck),
+                  eq(instanceUserRoles.role, "instance_admin"),
+                ),
+              )
+          : Promise.resolve([]),
+        usersNeedingOwnerCheck.length > 0 && agent.ownerTeamId
+          ? db
+              .select({ subjectId: teamMembers.subjectId })
+              .from(teamMembers)
+              .where(
+                and(
+                  eq(teamMembers.companyId, agent.companyId),
+                  eq(teamMembers.teamId, agent.ownerTeamId),
+                  eq(teamMembers.subjectType, "user"),
+                  inTextArray(teamMembers.subjectId, usersNeedingOwnerCheck),
+                  eq(teamMembers.role, "lead"),
+                ),
+              )
+          : Promise.resolve([]),
+      ]);
+
+      const roleByUser = new Map(membershipRows.map((row) => [row.principalId, row.role]));
+      const instAdminUsers = new Set(instAdminRows.map((row) => row.userId));
+      const teamLeadUsers = new Set(teamLeadRows.map((row) => row.subjectId));
+
+      for (const userId of responsibleUserIds) {
+        const role = roleByUser.get(userId);
+        if (!role || role === "viewer") return false;
         // If the agent already has a different privacy owner, require the responsible user
         // to be allowed to manage that agent's privacy (owner/admin/team lead/privacy owner).
         if (
           agent.privacyOwnerUserId &&
           agent.privacyOwnerUserId !== userId &&
-          !(await canBoardUserManageAgentPrivacy(db, agent.companyId, userId, agent, {
-            ignoreInstanceAdmin: actor.ignoreInstanceAdmin,
-          }))
+          agent.createdByUserId !== userId &&
+          !["owner", "admin"].includes(role) &&
+          !instAdminUsers.has(userId) &&
+          !teamLeadUsers.has(userId)
         ) {
           return false;
         }
