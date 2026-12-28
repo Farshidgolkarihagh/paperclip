@@ -414,6 +414,9 @@ export function agentRecordQueries(db: Db) {
         role: agents.role,
         status: agents.status,
         reportsTo: agents.reportsTo,
+        visibility: agents.visibility,
+        privacyOwnerUserId: agents.privacyOwnerUserId,
+        ownerTeamId: agents.ownerTeamId,
       })
       .from(agents)
       .where(and(eq(agents.companyId, companyId), ne(agents.status, "terminated")));

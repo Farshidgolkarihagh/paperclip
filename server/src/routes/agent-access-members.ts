@@ -15,6 +15,7 @@ import {
   syncPrivateAgentAccessMembers,
 } from "../services/agent-privacy.js";
 import { accessService, logActivity } from "../services/index.js";
+import { resolveActorResponsibleUserIds } from "../services/authorization-read-scope.js";
 import { assertCompanyAccess, getActorInfo, hasCompanyAccess } from "./authz.js";
 
 export function registerAgentAccessMemberRoutes(router: Router, db: Db) {
@@ -230,6 +231,18 @@ export function registerAgentAccessMemberRoutes(router: Router, db: Db) {
       }
       if (req.actor.type === "agent" && req.actor.agentId && member.subjectType === "agent" && member.subjectId === req.actor.agentId) {
         res.status(422).json({ error: "Cannot remove yourself from a private agent's access members" });
+        return;
+      }
+      if (req.actor.type === "board" && req.actor.userId && member.subjectType === "user" && member.subjectId === req.actor.userId) {
+        res.status(422).json({ error: "Cannot remove yourself from a private agent's access members" });
+        return;
+      }
+      if (
+        req.actor.type === "agent" &&
+        member.subjectType === "user" &&
+        resolveActorResponsibleUserIds(req.actor).includes(member.subjectId)
+      ) {
+        res.status(422).json({ error: "Cannot remove a responsible user from a private agent's access members" });
         return;
       }
     }

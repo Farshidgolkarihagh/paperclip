@@ -1,5 +1,6 @@
 import type { Request } from "express";
-import { and, eq, inArray, isNull, ne } from "drizzle-orm";
+import { and, eq, isNull, ne } from "drizzle-orm";
+import { inTextArray, inUuidArray } from "../database-id-filter.js";
 import {
   agentAccessMembers,
   agents,
@@ -166,7 +167,7 @@ export async function validateAndAuthorizeAgentAccessMembers(
         and(
           eq(companyMemberships.companyId, input.companyId),
           eq(companyMemberships.principalType, "user"),
-          inArray(companyMemberships.principalId, userIds),
+          inTextArray(companyMemberships.principalId, userIds),
           eq(companyMemberships.status, "active"),
         ),
       );
@@ -183,7 +184,7 @@ export async function validateAndAuthorizeAgentAccessMembers(
     const existingAgents = await dbOrTx
       .select({ id: agents.id })
       .from(agents)
-      .where(and(eq(agents.companyId, input.companyId), inArray(agents.id, agentIdsToCheck)));
+      .where(and(eq(agents.companyId, input.companyId), inUuidArray(agents.id, agentIdsToCheck)));
     const existingAgentSet = new Set(existingAgents.map((row) => row.id));
     for (const agentId of agentIdsToCheck) {
       if (!existingAgentSet.has(agentId)) {
@@ -199,7 +200,7 @@ export async function validateAndAuthorizeAgentAccessMembers(
       .where(
         and(
           eq(teams.companyId, input.companyId),
-          inArray(teams.id, teamIds),
+          inUuidArray(teams.id, teamIds),
           isNull(teams.archivedAt),
         ),
       );
@@ -243,37 +244,47 @@ export async function syncPrivateAgentAccessMembers(
       })
     : undefined;
 
-  if (input.replace) {
-    await dbOrTx
-      .delete(agentAccessMembers)
-      .where(
-        and(
-          eq(agentAccessMembers.companyId, input.companyId),
-          eq(agentAccessMembers.agentId, input.agentId),
-        ),
-      );
-  }
+  const runWrites = async (txDb: Db) => {
+    if (input.replace) {
+      await txDb
+        .delete(agentAccessMembers)
+        .where(
+          and(
+            eq(agentAccessMembers.companyId, input.companyId),
+            eq(agentAccessMembers.agentId, input.agentId),
+          ),
+        );
+    }
 
-  if (validated && validated.length > 0) {
-    await dbOrTx
-      .insert(agentAccessMembers)
-      .values(
-        validated.map((member) => ({
-          companyId: input.companyId,
-          agentId: input.agentId,
-          subjectType: member.subjectType,
-          subjectId: member.subjectId,
-        })),
-      )
-      .onConflictDoNothing();
-  }
+    if (validated && validated.length > 0) {
+      await txDb
+        .insert(agentAccessMembers)
+        .values(
+          validated.map((member) => ({
+            companyId: input.companyId,
+            agentId: input.agentId,
+            subjectType: member.subjectType,
+            subjectId: member.subjectId,
+          })),
+        )
+        .onConflictDoNothing();
+    }
 
-  if (input.visibility === "private") {
-    await ensurePrivateAgentSelfLockoutMembers(dbOrTx, {
-      companyId: input.companyId,
-      agentId: input.agentId,
-      actor: input.actor,
-      privacyOwnerUserId: input.privacyOwnerUserId,
+    if (input.visibility === "private") {
+      await ensurePrivateAgentSelfLockoutMembers(txDb, {
+        companyId: input.companyId,
+        agentId: input.agentId,
+        actor: input.actor,
+        privacyOwnerUserId: input.privacyOwnerUserId,
+      });
+    }
+  };
+
+  if ("nestedIndex" in dbOrTx || typeof dbOrTx.transaction !== "function") {
+    await runWrites(dbOrTx);
+  } else {
+    await dbOrTx.transaction(async (tx) => {
+      await runWrites(tx as unknown as Db);
     });
   }
 }
@@ -291,19 +302,19 @@ export async function enrichAgentAccessMembers(
       ? db
           .select({ id: authUsers.id, name: authUsers.name, email: authUsers.email })
           .from(authUsers)
-          .where(inArray(authUsers.id, userIds))
+          .where(inTextArray(authUsers.id, userIds))
       : Promise.resolve([]),
     agentIds.length > 0
       ? db
           .select({ id: agents.id, name: agents.name })
           .from(agents)
-          .where(inArray(agents.id, agentIds))
+          .where(inUuidArray(agents.id, agentIds))
       : Promise.resolve([]),
     teamIds.length > 0
       ? db
           .select({ id: teams.id, name: teams.name })
           .from(teams)
-          .where(inArray(teams.id, teamIds))
+          .where(inUuidArray(teams.id, teamIds))
       : Promise.resolve([]),
   ]);
 
@@ -374,7 +385,7 @@ export async function filterReadableAgentsForPrivacy<T extends AgentPrivacyRecor
       .where(
         and(
           eq(agentAccessMembers.companyId, companyId),
-          inArray(agentAccessMembers.agentId, privateIds),
+          inUuidArray(agentAccessMembers.agentId, privateIds),
         ),
       ),
     ...requiredPrincipals.map((p) => getActorTeamIds(db, companyId, p.type, p.id)),

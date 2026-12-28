@@ -247,19 +247,30 @@ export function routineRoutes(
       routine.ownerTeamId,
     );
     // An agent manages its own routines, those of direct-report subordinates when
-    // directed by an authorized person, those of the person its run works for,
-    // and team-owned routines where both the agent and responsible user belong to the team.
+    // directed by an authorized person (owner/admin or tasks:assign), those of the
+    // person its run works for, and team-owned routines where both the agent and
+    // responsible user belong to the team.
     if (
       routine.assigneeAgentId !== req.actor.agentId &&
       !isOwnerTeamMember &&
-      !(await agentActsForRoutinePerson(req, routine)) &&
-      !(
-        Boolean(routine.assigneeAgentId) &&
-        (await isDirectSubordinateAgent(db, routine.companyId, req.actor.agentId, routine.assigneeAgentId)) &&
-        Boolean(await agentPersonInCompany(db, req, routine.companyId))
-      )
+      !(await agentActsForRoutinePerson(req, routine))
     ) {
-      throw forbidden("Agents can only manage routines assigned to themselves, or routines the person they work for is responsible for");
+      let canManageSubordinate = false;
+      if (
+        routine.assigneeAgentId &&
+        (await isDirectSubordinateAgent(db, routine.companyId, req.actor.agentId, routine.assigneeAgentId))
+      ) {
+        const person = await agentPersonInCompany(db, req, routine.companyId);
+        canManageSubordinate = Boolean(
+          person &&
+            (person.role === "owner" ||
+              person.role === "admin" ||
+              (await access.canUser(routine.companyId, person.userId, "tasks:assign"))),
+        );
+      }
+      if (!canManageSubordinate) {
+        throw forbidden("Agents can only manage routines assigned to themselves, or routines the person they work for is responsible for");
+      }
     }
     return routine;
   }

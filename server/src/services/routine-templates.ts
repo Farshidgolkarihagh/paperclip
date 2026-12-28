@@ -85,6 +85,7 @@ export interface RoutineTemplateActor {
   agentId?: string | null;
   agentCompanyId?: string;
   actorResponsibleUserId?: string | null;
+  canDelegateSubordinateRoutines?: boolean;
   runId?: string | null;
 }
 
@@ -833,8 +834,8 @@ export function routineTemplatesService(
 
       if (actor.agentId && !actor.userId && assigneeAgentId !== actor.agentId) {
         const canManageSubordinate =
+          actor.canDelegateSubordinateRoutines === true &&
           Boolean(assigneeAgentId) &&
-          Boolean(actor.actorResponsibleUserId) &&
           (await isDirectSubordinateAgent(db, companyId, actor.agentId, assigneeAgentId));
         if (!canManageSubordinate) {
           throw forbidden("Agents can only manage routines assigned to themselves");

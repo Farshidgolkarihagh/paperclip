@@ -1426,7 +1426,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
     req: Request,
     rows: T[],
     fallbackCompanyId?: string,
-  ) {
+  ): Promise<T[]> {
     const decisions = await Promise.all(rows.map((agent) => {
       const id = typeof agent.id === "string" ? agent.id : null;
       const companyId = typeof agent.companyId === "string" ? agent.companyId : fallbackCompanyId ?? null;
@@ -1436,8 +1436,9 @@ function inlineAgentFileMimeType(filename: string): string | null {
     const allowedRows = rows.filter((_, index) => decisions[index]?.allowed);
     if (allowedRows.length === 0) return allowedRows;
     const companyIds = [...new Set(allowedRows.map((a) => (typeof a.companyId === "string" ? a.companyId : fallbackCompanyId ?? "")).filter(Boolean))];
+    let privacyFiltered: T[];
     if (companyIds.length === 1) {
-      return filterReadableAgentsForPrivacy(
+      privacyFiltered = (await filterReadableAgentsForPrivacy(
         db,
         companyIds[0]!,
         req.actor,
@@ -1446,16 +1447,29 @@ function inlineAgentFileMimeType(filename: string): string | null {
           id: row.id as string,
           companyId: (typeof row.companyId === "string" ? row.companyId : companyIds[0]!) as string,
         })),
-      ) as unknown as T[];
-    }
-    const visible: T[] = [];
-    for (const row of allowedRows) {
-      const cid = typeof row.companyId === "string" ? row.companyId : fallbackCompanyId;
-      if (!cid || (await canActorReadPrivateAgent(db, req.actor, { ...row, id: row.id as string, companyId: cid }))) {
-        visible.push(row);
+      )) as unknown as T[];
+    } else {
+      privacyFiltered = [];
+      for (const row of allowedRows) {
+        const cid = typeof row.companyId === "string" ? row.companyId : fallbackCompanyId;
+        if (!cid || (await canActorReadPrivateAgent(db, req.actor, { ...row, id: row.id as string, companyId: cid }))) {
+          privacyFiltered.push(row);
+        }
       }
     }
-    return visible;
+    const hasNestedReports = privacyFiltered.some((row) => Array.isArray(row.reports));
+    if (!hasNestedReports) return privacyFiltered;
+    return Promise.all(
+      privacyFiltered.map(async (row) => {
+        if (!Array.isArray(row.reports)) return row;
+        const filteredReports = await filterAgentsForActor(
+          req,
+          row.reports as Record<string, unknown>[],
+          typeof row.companyId === "string" ? row.companyId : fallbackCompanyId,
+        );
+        return { ...row, reports: filteredReports } as T;
+      }),
+    );
   }
 
   async function getCurrentUserRedactionOptions() {
@@ -2050,11 +2064,23 @@ function inlineAgentFileMimeType(filename: string): string | null {
     res.json(result);
   });
 
-  async function assertCanReadAgent(req: Request, targetAgent: { id: string; companyId: string }) {
+  async function assertCanReadAgent(
+    req: Request,
+    targetAgent: {
+      id: string;
+      companyId: string;
+      visibility?: string | null;
+      privacyOwnerUserId?: string | null;
+      ownerTeamId?: string | null;
+    },
+  ) {
     if (!hasCompanyAccess(req, targetAgent.companyId)) {
       throw notFound("Agent not found");
     }
     assertCompanyAccess(req, targetAgent.companyId);
+    if (targetAgent.visibility === "private" && !(await canActorReadPrivateAgent(db, req.actor, targetAgent))) {
+      throw notFound("Agent not found");
+    }
     if (req.actor.type === "board") {
       await assertCanReadConfigurations(req, targetAgent.companyId);
       return;
@@ -4748,7 +4774,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
   router.get("/companies/:companyId/agent-configurations", async (req, res) => {
     const companyId = req.params.companyId as string;
     await assertCanReadConfigurations(req, companyId);
-    const rows = await svc.list(companyId);
+    const rows = await filterReadableAgentsForPrivacy(db, companyId, req.actor, await svc.list(companyId));
     res.json(rows.map((row) => redactAgentConfiguration(row)));
   });
 
@@ -6859,23 +6885,53 @@ function inlineAgentFileMimeType(filename: string): string | null {
       },
     };
     const command = requestedStatus === "paused" ? "pause" : requestedStatus === "idle" ? "resume" : requestedStatus === "terminated" ? "terminate" : null;
-    const agent = command
-      ? await svcLifecycle.updateAndTransition(id, command, patchData, updateOptions)
-      : await svc.update(id, patchData, updateOptions);
+    let agent: Awaited<ReturnType<typeof svc.update>>;
+    if (privacyOnlyChange && !command) {
+      const nextVisibility = (patchData.visibility === "private" ? "private" : patchData.visibility === "open" ? "open" : existing.visibility === "private" ? "private" : "open") as "open" | "private";
+      const nextPrivacyOwnerUserId =
+        typeof patchData.privacyOwnerUserId === "string"
+          ? patchData.privacyOwnerUserId
+          : existing.privacyOwnerUserId ?? (nextVisibility === "private" ? resolveInitialAgentPrivacyOwnerUserId(req.actor, existing.privacyOwnerUserId) : null);
+      await db.transaction(async (tx) => {
+        const txDb = tx as unknown as Db;
+        await tx
+          .update(agentsTable)
+          .set({
+            visibility: nextVisibility,
+            privacyOwnerUserId: nextPrivacyOwnerUserId,
+            updatedAt: new Date(),
+          })
+          .where(and(eq(agentsTable.id, id), eq(agentsTable.companyId, existing.companyId)));
+        await syncPrivateAgentAccessMembers(txDb, {
+          companyId: existing.companyId,
+          agentId: existing.id,
+          visibility: nextVisibility,
+          privacyOwnerUserId: nextPrivacyOwnerUserId,
+          actor: req.actor,
+          accessMembers: patchAccessMembers,
+          replace: touchesAccessMembers,
+        });
+      });
+      agent = await svc.getById(id);
+    } else {
+      agent = command
+        ? await svcLifecycle.updateAndTransition(id, command, patchData, updateOptions)
+        : await svc.update(id, patchData, updateOptions);
+      if (agent && touchesPrivacyFields) {
+        await syncPrivateAgentAccessMembers(db, {
+          companyId: agent.companyId,
+          agentId: agent.id,
+          visibility: agent.visibility === "private" ? "private" : "open",
+          privacyOwnerUserId: agent.privacyOwnerUserId ?? resolveInitialAgentPrivacyOwnerUserId(req.actor, existing.privacyOwnerUserId),
+          actor: req.actor,
+          accessMembers: patchAccessMembers,
+          replace: touchesAccessMembers,
+        });
+      }
+    }
     if (!agent) {
       res.status(404).json({ error: "Agent not found" });
       return;
-    }
-    if (touchesPrivacyFields) {
-      await syncPrivateAgentAccessMembers(db, {
-        companyId: agent.companyId,
-        agentId: agent.id,
-        visibility: agent.visibility === "private" ? "private" : "open",
-        privacyOwnerUserId: agent.privacyOwnerUserId ?? resolveInitialAgentPrivacyOwnerUserId(req.actor, existing.privacyOwnerUserId),
-        actor: req.actor,
-        accessMembers: patchAccessMembers,
-        replace: touchesAccessMembers,
-      });
     }
     if (foundryPatchInstall) {
       await db

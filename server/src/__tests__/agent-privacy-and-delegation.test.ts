@@ -340,12 +340,18 @@ describeEmbeddedPostgres("agent privacy and subordinate delegation", { concurren
     // A member of the granted Founders team can read the private agent.
     expect((await request(teamMemberBoardApp).get(`/api/agents/${f.subordinateAgent.id}`)).status).toBe(200);
 
-    // Outsider user and peer agent cannot read the private agent or see it in list.
+    // Outsider user and peer agent cannot read the private agent, its configuration, or see it in list/org.
     expect((await request(outsiderBoardApp).get(`/api/agents/${f.subordinateAgent.id}`)).status).toBe(404);
+    expect((await request(outsiderBoardApp).get(`/api/agents/${f.subordinateAgent.id}/configuration`)).status).toBe(404);
     expect((await request(peerApp).get(`/api/agents/${f.subordinateAgent.id}`)).status).toBe(404);
     const outsiderList = await request(outsiderBoardApp).get(`/api/companies/${f.companyId}/agents`);
     expect(outsiderList.status).toBe(200);
     expect((outsiderList.body as Array<{ id: string }>).some((a) => a.id === f.subordinateAgent.id)).toBe(false);
+    const outsiderOrg = await request(outsiderBoardApp).get(`/api/companies/${f.companyId}/org`);
+    expect(outsiderOrg.status).toBe(200);
+    const flattenOrgIds = (nodes: Array<{ id: string; reports?: Array<{ id: string; reports?: unknown[] }> }>): string[] =>
+      nodes.flatMap((n) => [n.id, ...(Array.isArray(n.reports) ? flattenOrgIds(n.reports as typeof nodes) : [])]);
+    expect(flattenOrgIds(outsiderOrg.body)).not.toContain(f.subordinateAgent.id);
 
     // 2. PUT /agents/:id/access-members with an empty accessMembers list while private must NOT lock out caller/target/owner.
     const putRes = await request(managerApp)
@@ -561,5 +567,68 @@ describeEmbeddedPostgres("agent privacy and subordinate delegation", { concurren
         assigneeAgentId: f.subordinateAgent.id,
       });
     expect(undirectedRes.status).toBe(403);
+
+    // Manager agent directed by a viewer (without tasks:assign) CANNOT create or update subordinate routines.
+    const viewerUserId = `viewer-${randomUUID()}`;
+    const now = new Date();
+    await db.insert(authUsers).values({
+      id: viewerUserId,
+      name: "Viewer",
+      email: `${viewerUserId}@example.test`,
+      emailVerified: true,
+      createdAt: now,
+      updatedAt: now,
+    });
+    await db.insert(companyMemberships).values({
+      companyId: f.companyId,
+      principalType: "user",
+      principalId: viewerUserId,
+      membershipRole: "viewer",
+      status: "active",
+    });
+    const [viewerIssue] = await db
+      .insert(issues)
+      .values({
+        companyId: f.companyId,
+        title: "Viewer task",
+        status: "in_progress",
+        priority: "medium",
+        assigneeAgentId: f.managerAgent.id,
+        createdByUserId: viewerUserId,
+      })
+      .returning();
+    const [viewerRun] = await db
+      .insert(heartbeatRuns)
+      .values({
+        companyId: f.companyId,
+        agentId: f.managerAgent.id,
+        issueId: viewerIssue!.id,
+        status: "running",
+        invocationSource: "assignment",
+      })
+      .returning();
+    const viewerDirectedManagerApp = createApp(db, {
+      type: "agent",
+      agentId: f.managerAgent.id,
+      companyId: f.companyId,
+      runId: viewerRun!.id,
+      onBehalfOfUserId: viewerUserId,
+      onBehalfOfMemberships: [{ companyId: f.companyId, membershipRole: "viewer", status: "active" }],
+      source: "agent_key",
+    });
+    expect(
+      (
+        await request(viewerDirectedManagerApp)
+          .post(`/api/companies/${f.companyId}/routines`)
+          .send({ title: "Viewer Subordinate Routine", assigneeAgentId: f.subordinateAgent.id })
+      ).status,
+    ).toBe(403);
+    expect(
+      (
+        await request(viewerDirectedManagerApp)
+          .patch(`/api/routines/${createRes.body.id}`)
+          .send({ title: "Unauthorized Viewer Update" })
+      ).status,
+    ).toBe(403);
   });
 });

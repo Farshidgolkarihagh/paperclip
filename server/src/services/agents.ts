@@ -46,6 +46,9 @@ export interface OrgAgentNode extends Record<string, unknown> {
   name: string;
   role: string;
   status: string;
+  visibility?: string;
+  privacyOwnerUserId?: string | null;
+  ownerTeamId?: string | null;
   reports: OrgAgentNode[];
 }
 
@@ -517,6 +520,9 @@ export function agentService(db: Db, budgetHooks: BudgetServiceHooks = {}) {
           name: member.name,
           role: member.role,
           status: member.status,
+          visibility: member.visibility,
+          privacyOwnerUserId: member.privacyOwnerUserId,
+          ownerTeamId: member.ownerTeamId,
           reports: build(member.id),
         }));
       };
