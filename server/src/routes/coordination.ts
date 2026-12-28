@@ -16,6 +16,7 @@ import {
 } from "@paperclipai/shared";
 import { z } from "zod";
 import { forbidden, notFound, unauthorized } from "../errors.js";
+import { isDirectSubordinateAgent } from "../services/agent-privacy.js";
 import {
   accessService,
   heartbeatService,
@@ -103,8 +104,13 @@ export function coordinationRoutes(
     if (req.actor.type === "board") return routine;
     if (req.actor.type !== "agent" || !req.actor.agentId) throw unauthorized();
     await assertAgentCanMutateRoutines(db, req, routine.companyId);
+    const isDirectedSubordinateRoutine =
+      Boolean(routine.assigneeAgentId) &&
+      (await isDirectSubordinateAgent(db, routine.companyId, req.actor.agentId, routine.assigneeAgentId)) &&
+      Boolean(await agentPersonInCompany(db, req, routine.companyId));
     if (
       routine.assigneeAgentId !== req.actor.agentId &&
+      !isDirectedSubordinateRoutine &&
       !(await agentActsForRoutinePerson(req, routine))
     ) {
       throw forbidden(
