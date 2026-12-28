@@ -159,18 +159,42 @@ export async function validateAndAuthorizeAgentAccessMembers(
     else if (raw.subjectType === "team") teamIds.push(subjectId);
   }
 
+  const agentIdsToCheck = agentIds.filter((id) => id !== input.allowPendingTargetAgentId);
+  const [existingUsers, existingAgents, activeTeams] = await Promise.all([
+    userIds.length > 0
+      ? dbOrTx
+          .select({ principalId: companyMemberships.principalId })
+          .from(companyMemberships)
+          .where(
+            and(
+              eq(companyMemberships.companyId, input.companyId),
+              eq(companyMemberships.principalType, "user"),
+              inTextArray(companyMemberships.principalId, userIds),
+              eq(companyMemberships.status, "active"),
+            ),
+          )
+      : Promise.resolve([]),
+    agentIdsToCheck.length > 0
+      ? dbOrTx
+          .select({ id: agents.id })
+          .from(agents)
+          .where(and(eq(agents.companyId, input.companyId), inUuidArray(agents.id, agentIdsToCheck)))
+      : Promise.resolve([]),
+    teamIds.length > 0
+      ? dbOrTx
+          .select({ id: teams.id })
+          .from(teams)
+          .where(
+            and(
+              eq(teams.companyId, input.companyId),
+              inUuidArray(teams.id, teamIds),
+              isNull(teams.archivedAt),
+            ),
+          )
+      : Promise.resolve([]),
+  ]);
+
   if (userIds.length > 0) {
-    const existingUsers = await dbOrTx
-      .select({ principalId: companyMemberships.principalId })
-      .from(companyMemberships)
-      .where(
-        and(
-          eq(companyMemberships.companyId, input.companyId),
-          eq(companyMemberships.principalType, "user"),
-          inTextArray(companyMemberships.principalId, userIds),
-          eq(companyMemberships.status, "active"),
-        ),
-      );
     const existingUserSet = new Set(existingUsers.map((row) => row.principalId));
     for (const userId of userIds) {
       if (!existingUserSet.has(userId)) {
@@ -179,12 +203,7 @@ export async function validateAndAuthorizeAgentAccessMembers(
     }
   }
 
-  const agentIdsToCheck = agentIds.filter((id) => id !== input.allowPendingTargetAgentId);
   if (agentIdsToCheck.length > 0) {
-    const existingAgents = await dbOrTx
-      .select({ id: agents.id })
-      .from(agents)
-      .where(and(eq(agents.companyId, input.companyId), inUuidArray(agents.id, agentIdsToCheck)));
     const existingAgentSet = new Set(existingAgents.map((row) => row.id));
     for (const agentId of agentIdsToCheck) {
       if (!existingAgentSet.has(agentId)) {
@@ -194,16 +213,6 @@ export async function validateAndAuthorizeAgentAccessMembers(
   }
 
   if (teamIds.length > 0) {
-    const activeTeams = await dbOrTx
-      .select({ id: teams.id })
-      .from(teams)
-      .where(
-        and(
-          eq(teams.companyId, input.companyId),
-          inUuidArray(teams.id, teamIds),
-          isNull(teams.archivedAt),
-        ),
-      );
     const activeTeamSet = new Set(activeTeams.map((row) => row.id));
     for (const teamId of teamIds) {
       if (!activeTeamSet.has(teamId)) {
