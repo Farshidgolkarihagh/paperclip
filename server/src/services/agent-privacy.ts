@@ -594,14 +594,14 @@ export async function canActorManageAgentPrivacy(
 
       for (const userId of responsibleUserIds) {
         const role = roleByUser.get(userId);
-        if (!role || role === "viewer") return false;
+        if (!roleByUser.has(userId) || role === "viewer") return false;
         // If the agent already has a different privacy owner, require the responsible user
         // to be allowed to manage that agent's privacy (owner/admin/team lead/privacy owner).
         if (
           agent.privacyOwnerUserId &&
           agent.privacyOwnerUserId !== userId &&
           agent.createdByUserId !== userId &&
-          !["owner", "admin"].includes(role) &&
+          !["owner", "admin"].includes(role ?? "") &&
           !instAdminUsers.has(userId) &&
           !teamLeadUsers.has(userId)
         ) {
